@@ -1,0 +1,13 @@
+*.bin
+spa-eng/
+spa-eng.zip
+attention_benchmark
+attention_benchmark_sweep
+device_query
+*.exe
+.ipynb_checkpoints/
+__pycache__/
+report/*.aux
+report/*.log
+report/*.out
+report/*.synctex.gz

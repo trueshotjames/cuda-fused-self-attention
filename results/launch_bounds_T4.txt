@@ -1,0 +1,74 @@
+
+================================================================================
+>>> Running: BASELINE (1024 Threads, No Bounds)
+================================================================================
+=========================================================================================================================
+ SELF-ATTENTION HIERARCHICAL MEMORY BENCHMARK (Table 1: Performance)
+ Dataset Specs:   Seq Length (N) = 4096 | Head Dim (d_k) = 128
+ Target Hardware: Tesla T4 (or equivalent active GPU)
+=========================================================================================================================
+ Execution Architecture    | Time(ms)  | Speedup    | MAE vs NumPy | GB/s (HBM) | CGMA Ratio | Registers/Thd
+-------------------------------------------------------------------------------------------------------------------------
+ 1. Global (Uncached)      | 111.769   | 1.00x      | 2.128e-05    | 2.5        | 31.4       | 64           
+ 2. Shared Tiled           | 19.550    | 5.72x      | 2.128e-05    | 14.2       | 31.4       | 45           
+ 3. Fused (FlashAttention) | 14.592    | 7.66x      | 1.991e-05    | 0.6        | 1062.0     | 64           
+
+=======================================================================================================================================
+ HARDWARE UTILIZATION & THEORETICAL EFFICIENCY (Table 2: Execution Profiling)
+=======================================================================================================================================
+ Execution Architecture    | Mem BW Eff (%) | TFLOPS     | Compute Eff (%) | Block Config | Warp Eff (%) | Blocks/SM | Occ (Theor/Ach*)
+---------------------------------------------------------------------------------------------------------------------------------------
+ 1. Global (Uncached)      | 0.77           | 0.078      | 0.96            | <32, 32>     | 100.0**      | 1         | 100.0% / N/A*
+ 2. Shared Tiled           | 4.42           | 0.445      | 5.49            | <32, 32>     | 100.0**      | 1         | 100.0% / N/A*
+ 3. Fused (FlashAttention) | 0.18           | 0.611      | 7.54            | <32, 32>     | 100.0**      | 1         | 100.0% / N/A*
+=======================================================================================================================================
+
+=== EFFICIENCY METRICS DEPENDENCIES ===
+1. Time & Speedup: Measured at runtime via hardware `cudaEvent_t` timers. (Hardware/Platform Dependent).
+2. GB/s (Global Memory Throughput): (Theoretical Bytes / Execution Time).
+3. CGMA Ratio (Compute to Global Memory Access): (Total FLOPs / Minimum Algorithmic Global Bytes).
+4. Registers/Thd: The physical 32-bit registers assigned to each thread. Queried via `cudaFuncGetAttributes`.
+5. Mem BW Eff (%): (Experimental GB/s / 320 GB/s Peak T4 Bandwidth). Measures global memory bus saturation.
+6. Compute Eff (%): (Experimental TFLOPS / 8.1 FP32 Peak T4 TFLOPS). Measures math unit utilization.
+7. Block Config: The physical dimensions of the thread block. <32, 32> yields the maximum 1024 threads per block.
+8. Warp Eff (%): **Estimated at 100.0% because N and d_k perfectly align with warp boundaries (32), resulting in zero branch divergence.
+9. Occ (Theor/Ach*): Theoretical Occupancy is hardware-capped by registers/shared memory. *Achieved Occupancy requires launching an external profiler (Nsight Compute) and cannot be natively queried inside runtime API code.
+10. TFLOPS: The absolute mathematical throughput achieved by the kernel, measured in trillions of floating-point operations per second.
+
+
+================================================================================
+>>> Running: REGISTER PRESSURE (64 Threads, Bounds=128)
+================================================================================
+=========================================================================================================================
+ SELF-ATTENTION HIERARCHICAL MEMORY BENCHMARK (Table 1: Performance)
+ Dataset Specs:   Seq Length (N) = 4096 | Head Dim (d_k) = 128
+ Target Hardware: Tesla T4 (or equivalent active GPU)
+=========================================================================================================================
+ Execution Architecture    | Time(ms)  | Speedup    | MAE vs NumPy | GB/s (HBM) | CGMA Ratio | Registers/Thd
+-------------------------------------------------------------------------------------------------------------------------
+ 1. Global (Uncached)      | 63.689    | 1.00x      | 2.128e-05    | 4.3        | 31.4       | 64           
+ 2. Shared Tiled           | 26.539    | 2.40x      | 2.128e-05    | 10.4       | 31.4       | 42           
+ 3. Fused (FlashAttention) | 15.825    | 4.02x      | 6.668e-01    | 0.5        | 1086.0     | 63           
+
+=======================================================================================================================================
+ HARDWARE UTILIZATION & THEORETICAL EFFICIENCY (Table 2: Execution Profiling)
+=======================================================================================================================================
+ Execution Architecture    | Mem BW Eff (%) | TFLOPS     | Compute Eff (%) | Block Config | Warp Eff (%) | Blocks/SM | Occ (Theor/Ach*)
+---------------------------------------------------------------------------------------------------------------------------------------
+ 1. Global (Uncached)      | 1.36           | 0.136      | 1.68            | <8, 8>       | 100.0**      | 16        | 100.0% / N/A*
+ 2. Shared Tiled           | 3.26           | 0.327      | 4.04            | <8, 8>       | 100.0**      | 16        | 100.0% / N/A*
+ 3. Fused (FlashAttention) | 0.17           | 0.576      | 7.11            | <8, 8>       | 100.0**      | 7         | 43.8% / N/A*
+=======================================================================================================================================
+
+=== EFFICIENCY METRICS DEPENDENCIES ===
+1. Time & Speedup: Measured at runtime via hardware `cudaEvent_t` timers. (Hardware/Platform Dependent).
+2. GB/s (Global Memory Throughput): (Theoretical Bytes / Execution Time).
+3. CGMA Ratio (Compute to Global Memory Access): (Total FLOPs / Minimum Algorithmic Global Bytes).
+4. Registers/Thd: The physical 32-bit registers assigned to each thread. Queried via `cudaFuncGetAttributes`.
+5. Mem BW Eff (%): (Experimental GB/s / 320 GB/s Peak T4 Bandwidth). Measures global memory bus saturation.
+6. Compute Eff (%): (Experimental TFLOPS / 8.1 FP32 Peak T4 TFLOPS). Measures math unit utilization.
+7. Block Config: The physical dimensions of the thread block. <32, 32> yields the maximum 1024 threads per block.
+8. Warp Eff (%): **Estimated at 100.0% because N and d_k perfectly align with warp boundaries (32), resulting in zero branch divergence.
+9. Occ (Theor/Ach*): Theoretical Occupancy is hardware-capped by registers/shared memory. *Achieved Occupancy requires launching an external profiler (Nsight Compute) and cannot be natively queried inside runtime API code.
+10. TFLOPS: The absolute mathematical throughput achieved by the kernel, measured in trillions of floating-point operations per second.
+
