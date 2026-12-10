@@ -1,0 +1,702 @@
+\documentclass[10pt, a4paper]{article}
+
+% --- Essential Packages ---
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning, fit, arrows.meta, backgrounds, calc}
+\usepackage{booktabs} % CRITICAL: This enables \toprule, \midrule, and \bottomrule
+
+% --- Code Snippet Configuration ---
+\lstset{
+    basicstyle=\ttfamily\small,
+    backgroundcolor=\color{lightgray!10},
+    frame=single,
+    breaklines=true,
+    captionpos=b,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    keywordstyle=\color{blue},
+    commentstyle=\color{green!50!black},
+    stringstyle=\color{red}
+}
+
+\title{\textbf{Parallel Implementation of the Self-Attention Mechanism in Transformer Architecture}}
+\author{King James B. Villasin\\CS 239: Parallel Computing\\Professor: Francis Cabarle\\University of the Philippines Diliman}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+The self-attention mechanism in Transformer architectures suffers from quadratic scaling with sequence length, rapidly hitting the memory bandwidth bottleneck (the ``memory wall'') rather than raw computational limits. This study empirically evaluates three parallel computation strategies for self-attention on an NVIDIA Tesla T4 GPU in Google Colab: an unoptimized Global Memory baseline, a Shared Memory Tiled approach, and an IO-aware fully Fused kernel utilizing register tiling. By profiling execution time, computational correctness, and low-level hardware utilization, this project quantifies the architectural constraints of modern sequence modeling. The results demonstrate that while the unfused baseline is severely throttled by repetitive global memory accesses, the Fused kernel achieves a $7.77\times$ execution speed-up and a towering Compute to Global Memory Access (CGMA) ratio of 1062.0. By keeping massive intermediate matrices strictly on-chip and maximizing register utilization, the fused architecture entirely bypasses the memory wall, confirming that hardware-aware data locality is the critical foundation for scaling artificial intelligence.
+\end{abstract}
+
+\section{Introduction}
+The rapid evolution of artificial intelligence is fundamentally driven by the Transformer architecture \cite{vaswani2017}. However, as modern Large Language Models (LLMs) scale to process unprecedented context windows, they encounter a severe computational bottleneck: the self-attention mechanism scales quadratically with sequence length. Specifically, the processing of the sequence transitions rapidly from being compute-bound to severely memory-bandwidth bound. State-of-the-art developments in AI optimization, such as FlashAttention \cite{dao2022}, have proven that the key to overcoming this ``memory wall'' lies not in altering the core mathematics, but in utilizing hardware-aware memory management. By aggressively utilizing the GPU's L1 cache (shared memory) and thread-local registers, these advanced inference engines keep massive intermediate attention matrices strictly on-chip during the softmax normalization phase through a technique called \textit{kernel fusion}. This mini-project is directly motivated by these industry-leading techniques, seeking to implement and analyze the fundamental memory tiling and fusion strategies that make massive-context AI feasible today.
+
+\section{Background}
+To contextualize this optimization, it is crucial to understand the sequential execution of a standard Transformer block. Let $N$ represent the sequence length, $d_{\text{model}}$ represent the full embedding dimension, and $d_k$ represent the dimension of a single attention head. The Multi-Head Attention mechanism evaluates the contextual relationships between all tokens by executing the scaled dot-product attention formula\cite{vaswani2017}: 
+\begin{equation}
+\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V
+\end{equation}
+
+In a standard, unoptimized implementation, this formula is executed in a strict step-by-step sequence:
+\begin{itemize}
+    \item \textbf{Step 1: Linear Projections.} The input sequence $X$ (dimension $N \times d_{\text{model}}$) is multiplied by learned weight matrices to generate the Queries ($Q$), Keys ($K$), and Values ($V$) for each attention head. \\
+    \textbf{Output Dimension:} For a single head, $Q$, $K$, and $V$ are each $N \times d_k$ matrices. This step scales linearly with $N$ ($O(N \cdot d_{\text{model}}^2)$) and is overwhelmingly \textit{compute-bound}.
+    \item \textbf{Step 2: The Transpose Kernel ($QK^T$).} The model computes the raw attention scores by multiplying the $Q$ matrix ($N \times d_k$) by the transpose of the $K$ matrix ($d_k \times N$). \\
+    \textbf{Output Dimension:} An $N \times N$ matrix. This operation scales \textit{quadratically} with sequence length ($O(N^2 \cdot d_k)$).
+
+\item \textbf{Step 3: Scaling.} The unnormalized $N \times N$ score matrix $S = QK^T$ is scaled element-wise by the factor $\frac{1}{\sqrt{d_k}}$. This scaling stabilizes the gradients by preventing the dot products from growing excessively large prior to exponentiation. \\
+    \textbf{Output Dimension:} An $N \times N$ scaled score matrix.
+
+\item \textbf{Step 4: Safe Softmax.} To convert the scaled scores into a valid probability distribution matrix $P$, a row-wise softmax function is applied. For a given row $i$ and column $j$, the standard formulation is:
+\begin{equation}
+    P_{i,j} = \frac{\exp\left(\frac{1}{\sqrt{d_k}} S_{i,j}\right)}{\sum_{k=1}^{N} \exp\left(\frac{1}{\sqrt{d_k}} S_{i,k}\right)}
+\end{equation}
+
+However, exponentiating large raw attention scores directly causes severe numerical instability, rapidly exceeding the limits of 32-bit floating-point representation and resulting in hardware overflow (yielding \texttt{NaN} or \texttt{Inf} errors). To resolve this, the implementation utilizes a \textit{Safe Softmax} computation. By identifying the maximum scaled score in a row, denoted as $m_i = \max_k\left(\frac{1}{\sqrt{d_k}} S_{i,k}\right)$, this maximum value is subtracted from every element before exponentiation.
+
+This adjustment guarantees that the largest exponentiated value is exactly $\exp(0) = 1$, strictly preventing overflow. Crucially, due to the shift-invariance property of the softmax function, this alters the intermediate arithmetic but yields a mathematically identical final probability distribution. The equivalence is proven by expanding the exponents and factoring out the constant $\exp(-m_i)$:
+
+\begin{equation}
+    \frac{\exp\left(\frac{1}{\sqrt{d_k}} S_{i,j} - m_i\right)}{\sum_{k=1}^{N} \exp\left(\frac{1}{\sqrt{d_k}} S_{i,k} - m_i\right)} 
+    = \frac{\exp\left(\frac{1}{\sqrt{d_k}} S_{i,j}\right) \cdot \exp(-m_i)}{\exp(-m_i) \cdot \sum_{k=1}^{N} \exp\left(\frac{1}{\sqrt{d_k}} S_{i,k}\right)} 
+    = \frac{\exp\left(\frac{1}{\sqrt{d_k}} S_{i,j}\right)}{\sum_{k=1}^{N} \exp\left(\frac{1}{\sqrt{d_k}} S_{i,k}\right)} = P_{i,j}
+\end{equation}
+
+\textbf{Output Dimension:} An $N \times N$ probability matrix.
+
+\item \textbf{Step 5: Value Multiplication.} Finally, the normalized $N \times N$ probability matrix is multiplied by the $V$ matrix ($N \times d_k$) to generate the new, context-aware token representations. \\
+    \textbf{Output Dimension:} An $N \times d_k$ matrix.
+\end{itemize}
+
+\textbf{The Memory Wall:} More critically, in an unoptimized sequential implementation, the massive $N \times N$ intermediate attention score matrix from Step 2 must be fully materialized and written out to the GPU's slow High Bandwidth Memory (HBM). It must then be read back into the processing cores for Step 3 (Softmax), written back to HBM, and finally read again for Step 4 (Value Multiplication). 
+
+\section{Objectives}
+\begin{itemize}
+    \item To implement and compare three distinct parallelization strategies: an unoptimized Global Memory baseline (Method 1), a Shared Memory Tiled approach (Method 2), and a fully Fused kernel (Method 3).
+    \item To assess the mathematical correctness of the parallel CUDA implementations by measuring the Mean Absolute Error (MAE) against a standard CPU-computed baseline.
+    \item To quantify execution speed-up and evaluate low-level hardware utilization by analyzing precise architectural metrics, specifically: Compute Efficiency (TFLOPS), Global Memory Bandwidth throughput (GB/s), Thread Register Utilization, and the Compute to Global Memory Access (CGMA) ratio.
+\end{itemize}
+
+\section{Methodology}
+
+\subsection{Hardware Specifications}
+The benchmarking and execution of the parallel algorithms were conducted on an NVIDIA GPU in Google Colab. The dynamic configuration and fundamental properties of the device utilized for this experiment are detailed below:
+\begin{itemize}
+    \item \textbf{Device Name:} Tesla T4
+    \item \textbf{Total Global Memory:} 14,912 MB
+    \item \textbf{Max Threads per Block:} 1024
+    \item \textbf{Calculated Tile Width:} $32 \times 32$ (utilized to define the thread block dimensions for both the shared memory and fused kernel configurations)
+\end{itemize}
+\textit{Note: The kernel was compiled utilizing NVCC, successfully mapping to the architecture's native instruction set limits.}
+
+\subsection{Dataset and Pre-processing}
+The experimental data was sourced from the bilingual sentence pair repository at \url{https://www.manythings.org/anki/}. The raw dataset consists of plain-text, tab-delimited English and Spanish translation pairs of varying lengths. The code and methodology used for preprocessing the dataset was a modification of the code discussed in Collet's deep learning textbook\cite{chollet2021}.
+
+To prepare this raw text for hardware-level kernel execution, the data undergoes a systematic natural language processing pipeline. Initially, the text is normalized by converting all characters to lowercase and standardizing punctuation. The sentences are then tokenized, mapping discrete words to sequences of integer indices based on a constructed vocabulary. To accommodate the rigid structural requirements of matrix operations on GPUs, these variable-length integer sequences are padded to a uniform maximum sequence length $N=8,192$. 
+
+For the purpose of this hardware benchmark, it is assumed that this pre-processed input dataset feeds directly into the self-attention mechanism. Furthermore, to precisely isolate the performance bottlenecks of the memory hierarchy, the scope of the experiment is strictly narrowed. The kernels do not process the entire dataset; instead, execution is restricted to a single batch of data. Additionally, the computation simulates only a single attention head rather than a full multi-head attention block.
+
+The generation of the Query ($Q$), Key ($K$), and Value ($V$) matrices begins by passing the padded integer sequences through an embedding layer, which transforms the discrete tokens into continuous, dense vector representations (denoted as $X$). The $Q$, $K$, and $V$ matrices are then computed via linear projections. The embedded input matrix $X$ is multiplied by three distinct learned weight matrices: $W_Q$, $W_K$, and $W_V$. Mathematically, this is executed as $Q = X W_Q$, $K = X W_K$, and $V = X W_V$. This isolates the specific subspace representations required for the attention head's scoring mechanism.
+
+The final pre-processed inputs delivered to the CUDA kernels are structured as 32-bit floating-point (\texttt{float}) arrays. Each of the $Q$, $K$, and $V$ matrices possesses dimensions of $N \times d_k$, where the sequence length $N = 8,192$ and the head dimension $d_k = 128$. 
+
+The final output produced by the attention kernels is the attention-weighted sum of the Value vectors. This resultant matrix maintains the exact specifications of the inputs: a dense, 32-bit floating-point structure with dimensions of $8192 \times 128$, ready for subsequent linear projection in a standard Transformer architecture.
+
+\subsection{Implementation Methods}
+
+The core mathematical objective across all implementations is the computation of the scaled dot-product attention mechanism. Given the Query ($Q$), Key ($K$), and Value ($V$) matrices, the attention output ($O$) is defined by the following equation:
+\begin{equation}
+    O = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V
+\end{equation}
+Algorithmically, this requires three distinct phases: (1) computing the raw attention scores $S = QK^T$, (2) scaling the scores by $\frac{1}{\sqrt{d_k}}$ and applying a safe softmax function along the rows to yield probabilities $P$, and (3) multiplying these probabilities by the Value matrix to yield $O = PV$. 
+
+To analyze the performance impact of the GPU memory hierarchy, this mechanism was implemented using three distinct methodologies.
+
+
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    >=Stealth,
+    font=\sffamily,
+    % Component Styles
+    globalmem/.style={rectangle, draw=blue!80!black, fill=blue!10, thick, minimum width=19cm, minimum height=1.5cm, align=center, rounded corners},
+    sharedmem/.style={rectangle, thick, minimum width=2.5cm, minimum height=1.2cm, align=center},
+    registers/.style={rectangle, draw=red!70, fill=red!10, thick, minimum width=2.8cm, minimum height=1.2cm, align=center},
+    activetile/.style={rectangle, thick, align=center},
+    phasebox/.style={rectangle, draw=black!40, dashed, rounded corners, inner sep=10pt},
+    bottleneck/.style={->, ultra thick, red!80!black}
+]
+
+% ================= GLOBAL MEMORY (THE SOURCE & SINK) =================
+\node[globalmem] at (9, 4.2) (gmem) {\textbf{\Large Global Memory (HBM)} \\ \vspace{0.1cm} \footnotesize Stores the full $N \times d_k$ matrices ($Q, K, V$) \textbf{AND} the intermediate $N \times N$ matrices ($S, P$).};
+
+% ================= PHASE 1: S COMPUTATION (TILED) =================
+\node[sharedmem, draw=orange!80!black, fill=orange!10] at (1.5, 1.2) (qtile) {\textbf{$Q_{i,k}$} \\ \footnotesize (thread)};
+\node[sharedmem, draw=orange!80!black, fill=orange!10] at (4.5, 1.2) (ktile) {\textbf{$K_{k,j}^T$} \\ \footnotesize (thread)};
+
+\node[activetile, draw=orange!80!black, fill=orange!30, minimum width=1.5cm, minimum height=1.5cm] at (3, -2.5) (stile) {\textbf{$S_{i,j}$}};
+
+% Arrows from GM to Q and K
+\draw[->, ultra thick, orange!80!black] (gmem.south -| qtile) -- node[left, text=black] {\footnotesize Load Tile} (qtile.north);
+\draw[->, ultra thick, orange!80!black] (gmem.south -| ktile) -- node[right, text=black] {\footnotesize Load Tile} (ktile.north);
+
+% Arrows for Dot Product
+\draw[->, ultra thick, orange!80!black] (qtile.south) to[out=270, in=180] node[pos=0.5, above, text=black] {$\times$} (stile.west);
+\draw[->, ultra thick, orange!80!black] (ktile.south) to[out=270, in=0] (stile.east);
+
+% THE BOTTLENECK: Writing S to Global Memory (Centered Box)
+\draw[bottleneck] (stile.north) -- node[pos=0.2, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Write Full $S$}\\ \footnotesize (Bottleneck)} (gmem.south -| stile);
+
+
+% ================= PHASE 2: P COMPUTATION (GLOBAL) =================
+\node[rectangle, draw=cyan!80!black, fill=cyan!10, thick, minimum width=3.5cm, minimum height=1.5cm, align=center, rounded corners] at (9, -0.65) (softop) {\textbf{Global Softmax}};
+
+% THE BOTTLENECKS: Reading S and Writing P (Centered Boxes)
+\draw[bottleneck] (gmem.south -| 8.0, 0) -- node[pos=0.2, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Read Full $S$}\\ \footnotesize (Bottleneck)} (softop.north -| 8.0, 0);
+\draw[bottleneck] (softop.north -| 10.0, 0) -- node[pos=0.3, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Write Full $P$}\\ \footnotesize (Bottleneck)} (gmem.south -| 10.0, 0);
+
+
+% ================= PHASE 3: O COMPUTATION (TILED) =================
+\node[sharedmem, draw=purple!80!black, fill=purple!10] at (13.5, 1.2) (ptile) {\textbf{$P_{i,k}$} \\ \footnotesize (thread)};
+\node[sharedmem, draw=purple!80!black, fill=purple!10] at (16.5, 1.2) (vtile) {\textbf{$V_{k,j}$} \\ \footnotesize (thread)};
+
+\node[activetile, draw=purple!80!black, fill=purple!30, minimum width=1.5cm, minimum height=1.5cm] at (15, -2.5) (otile) {\textbf{$O_{i,j}$}};
+
+% THE BOTTLENECK: Reading P from Global Memory (Centered Box)
+\draw[bottleneck] (gmem.south -| ptile) -- node[pos=0.4, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Read Full $P$}\\ \footnotesize (Bottleneck)} (ptile.north);
+\draw[->, ultra thick, purple!80!black] (gmem.south -| vtile) -- node[right, text=black] {\footnotesize Load Tile} (vtile.north);
+
+% Arrows for Dot Product
+\draw[->, ultra thick, purple!80!black] (ptile.south) to[out=270, in=180] node[pos=0.5, above, text=black] {$\times$} (otile.west);
+\draw[->, ultra thick, purple!80!black] (vtile.south) to[out=270, in=0] (otile.east);
+
+% Writing Final Output (Centered Box)
+\draw[->, ultra thick, blue!80!black] (otile.north) -- node[pos=0.3, fill=white, draw=blue!80!black, thick, rounded corners, align=center, text=black] {\textbf{Commit $O_{tile}$}} (gmem.south -| otile);
+
+
+% ================= BACKGROUND PHASE BOXES =================
+\begin{scope}[on background layer]
+    \node[phasebox, fill=orange!5, fit={(-0.2, 1.9) (6.2, -3.7)}] (phase1) {};
+    \node[below=0.2cm of phase1, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 1: Tiled $QK^T$};
+
+    \node[phasebox, fill=cyan!5, fit={(6.6, 1.9) (11.4, -3.7)}] (phase2) {};
+    \node[below=0.2cm of phase2, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 2: Global Softmax};
+
+    \node[phasebox, fill=purple!5, fit={(11.8, 1.9) (18.2, -3.7)}] (phase3) {};
+    \node[below=0.2cm of phase3, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 3: Tiled $PV$};
+\end{scope}
+
+\end{tikzpicture}
+}
+\caption{Visualizing \textbf{Method 2} kernel flow. Red arrows explicitly indicate the severe bandwidth bottleneck caused by the fragmentation of the algorithm, forcing quadratic data materialization between the distinct kernel launches.}
+\label{fig:method2_poster}
+\end{figure}
+
+
+
+\subsubsection*{Method 1: Unfused Global Memory (Baseline Cache Bypass)}
+
+This method establishes a strict performance baseline by deliberately forcing the hardware to experience the highest possible latency. It implements the attention mechanism using three separate, sequential CUDA kernels (\texttt{matmul\_qkt\_glob}, \texttt{softmax\_glob}, and \texttt{matmul\_pv\_glob}), mimicking a naive, unfused implementation. To ensure a pure baseline, all memory transactions utilize inline PTX assembly with the \texttt{.cs} (Cache Streaming) modifier, unconditionally bypassing the GPU's L1 cache and immediately evicting data from the L2 cache. This guarantees every transaction incurs full High Bandwidth Memory (HBM) global latency ($\mathcal{GM}$).
+
+\textbf{Phase 1: Query-Key Dot Product (\texttt{matmul\_qkt\_glob})} \\
+The first kernel computes the unnormalized attention scores $S = QK^T \in \mathbb{R}^{N \times N}$. A 2D grid of threads is dispatched, where each thread $T_{i,j}$ is responsible for computing a single element $S_{i,j}$. The iterative process across the feature dimension $d_k$ is mathematically defined as:
+\begin{equation}
+    S_{i,j} = \sum_{k=1}^{d_k} \left( \text{Load}_{\mathcal{GM}}(Q_{i,k}) \times \text{Load}_{\mathcal{GM}}(K_{j,k}) \right)
+\end{equation}
+For every element, thread $T_{i,j}$ performs $2 \times d_k$ uncached reads from $\mathcal{GM}$. Upon completing the loop, the scalar result is written directly back to global memory via $\text{Store}_{\mathcal{GM}}(S_{i,j})$.
+
+\textbf{Phase 2: Row-wise Softmax (\texttt{softmax\_glob})} \\
+The second kernel applies the scaled softmax function to yield the probability matrix $P \in \mathbb{R}^{N \times N}$. A 1D block grid is utilized where a single thread $T_i$ processes an entire row $i$ of matrix $S$. Because intermediate values cannot be cached, this algorithm forces three redundant, $O(N)$ memory passes per row:
+\begin{enumerate}
+    \item \textbf{Scaling and Maximum Tracking:} Thread $T_i$ iterates $j \in [1, N]$ to scale the scores by $\sqrt{d_k}$ and find the row maximum ($m_i$):
+    \begin{equation*}
+        S'_{i,j} = \frac{\text{Load}_{\mathcal{GM}}(S_{i,j})}{\sqrt{d_k}} \quad \xrightarrow{} \quad \text{Store}_{\mathcal{GM}}(S'_{i,j}), \quad m_i = \max_j(S'_{i,j})
+    \end{equation*}
+    \item \textbf{Exponentiation and Summation:} Thread $T_i$ iterates again to compute the unnormalized exponentials and the running sum ($l_i$):
+    \begin{equation*}
+        P'_{i,j} = \exp\left(\text{Load}_{\mathcal{GM}}(S'_{i,j}) - m_i\right) \quad \xrightarrow{} \quad \text{Store}_{\mathcal{GM}}(P'_{i,j}), \quad l_i = \sum_j P'_{i,j}
+    \end{equation*}
+    \item \textbf{Normalization:} Thread $T_i$ iterates a third time to finalize the probabilities:
+    \begin{equation*}
+        P_{i,j} = \frac{\text{Load}_{\mathcal{GM}}(P'_{i,j})}{l_i} \quad \xrightarrow{} \quad \text{Store}_{\mathcal{GM}}(P_{i,j})
+    \end{equation*}
+\end{enumerate}
+This phase epitomizes the quadratic ``memory wall,'' as writing and repeatedly reading the massive $N \times N$ matrix strictly to and from $\mathcal{GM}$ acts as an extreme bandwidth bottleneck.
+
+\textbf{Phase 3: Probability-Value Dot Product (\texttt{matmul\_pv\_glob})} \\
+The final kernel computes the output matrix $O = PV \in \mathbb{R}^{N \times d_k}$. A 2D grid of threads is re-established, where each thread $T_{i,j}$ computes a single element $O_{i,j}$. The iterative accumulation over the sequence length $N$ is defined as:
+\begin{equation}
+    O_{i,j} = \sum_{k=1}^{N} \left( \text{Load}_{\mathcal{GM}}(P_{i,k}) \times \text{Load}_{\mathcal{GM}}(V_{k,j}) \right)
+\end{equation}
+Thread $T_{i,j}$ executes $2 \times N$ uncached reads from $\mathcal{GM}$ to resolve the dot product, committing the final output vector representation via $\text{Store}_{\mathcal{GM}}(O_{i,j})$.
+
+Method 1 serves not as an optimized solution, but as an engineered worst-case scenario designed to explicitly expose the severe penalty of the transformer ``memory wall.'' Its defining features include:
+\begin{itemize}
+    \item \textbf{Kernel Fragmentation (Unfused Structure):} The algorithm is strictly separated into three standalone kernels. This prevents any data reuse between the fundamental phases of the attention mechanism.
+    \item \textbf{Quadratic Data Materialization:} As a direct consequence of the unfused structure, the massive $N \times N$ intermediate matrices ($S$ and $P$) cannot be kept on-chip. They must be completely written out to global memory and read back in, triggering $O(N^2)$ memory transactions.
+    \item \textbf{Bandwidth-Bound Performance Profile:} The execution time is dictated entirely by High Bandwidth Memory (HBM) latency rather than the arithmetic capabilities of the GPU cores, establishing a pure baseline of unoptimized memory access.
+\end{itemize}
+
+
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    >=Stealth,
+    font=\sffamily,
+    % Component Styles
+    globalmem/.style={rectangle, draw=blue!80!black, fill=blue!10, thick, minimum width=19cm, minimum height=1.5cm, align=center, rounded corners},
+    sharedmem/.style={rectangle, thick, minimum width=2.5cm, minimum height=1.2cm, align=center},
+    registers/.style={rectangle, draw=red!70, fill=red!10, thick, minimum width=2.8cm, minimum height=1.2cm, align=center},
+    activetile/.style={rectangle, thick, align=center},
+    phasebox/.style={rectangle, draw=black!40, dashed, rounded corners, inner sep=10pt},
+    bottleneck/.style={->, ultra thick, red!80!black}
+]
+
+% ================= GLOBAL MEMORY (THE SOURCE & SINK) =================
+\node[globalmem] at (9, 4.2) (gmem) {\textbf{\Large Global Memory (HBM)} \\ \vspace{0.1cm} \footnotesize Stores the full $N \times d_k$ matrices ($Q, K, V$) \textbf{AND} the intermediate $N \times N$ matrices ($S, P$).};
+
+% ================= PHASE 1: S COMPUTATION (TILED) =================
+\node[sharedmem, draw=orange!80!black, fill=orange!10] at (1.5, 1.2) (qtile) {\textbf{$Q_{tile}$} \\ \footnotesize (L1 Shared Mem)};
+\node[sharedmem, draw=orange!80!black, fill=orange!10] at (4.5, 1.2) (ktile) {\textbf{$K_{tile}^T$} \\ \footnotesize (L1 Shared Mem)};
+
+\node[activetile, draw=orange!80!black, fill=orange!30, minimum width=1.5cm, minimum height=1.5cm] at (3, -2.5) (stile) {\textbf{$S_{tile}$}};
+
+% Arrows from GM to Q and K
+\draw[->, ultra thick, orange!80!black] (gmem.south -| qtile) -- node[left, text=black] {\footnotesize Load Tile} (qtile.north);
+\draw[->, ultra thick, orange!80!black] (gmem.south -| ktile) -- node[right, text=black] {\footnotesize Load Tile} (ktile.north);
+
+% Arrows for Dot Product
+\draw[->, ultra thick, orange!80!black] (qtile.south) to[out=270, in=180] node[pos=0.5, above, text=black] {$\times$} (stile.west);
+\draw[->, ultra thick, orange!80!black] (ktile.south) to[out=270, in=0] (stile.east);
+
+% THE BOTTLENECK: Writing S to Global Memory (Centered Box)
+\draw[bottleneck] (stile.north) -- node[pos=0.2, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Write Full $S$}\\ \footnotesize (Bottleneck)} (gmem.south -| stile);
+
+
+% ================= PHASE 2: P COMPUTATION (GLOBAL) =================
+\node[rectangle, draw=cyan!80!black, fill=cyan!10, thick, minimum width=3.5cm, minimum height=1.5cm, align=center, rounded corners] at (9, -0.65) (softop) {\textbf{Global Softmax}};
+
+% THE BOTTLENECKS: Reading S and Writing P (Centered Boxes)
+\draw[bottleneck] (gmem.south -| 8.0, 0) -- node[pos=0.2, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Read Full $S$}\\ \footnotesize (Bottleneck)} (softop.north -| 8.0, 0);
+\draw[bottleneck] (softop.north -| 10.0, 0) -- node[pos=0.3, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Write Full $P$}\\ \footnotesize (Bottleneck)} (gmem.south -| 10.0, 0);
+
+
+% ================= PHASE 3: O COMPUTATION (TILED) =================
+\node[sharedmem, draw=purple!80!black, fill=purple!10] at (13.5, 1.2) (ptile) {\textbf{$P_{tile}$} \\ \footnotesize (L1 Shared Mem)};
+\node[sharedmem, draw=purple!80!black, fill=purple!10] at (16.5, 1.2) (vtile) {\textbf{$V_{tile}$} \\ \footnotesize (L1 Shared Mem)};
+
+\node[activetile, draw=purple!80!black, fill=purple!30, minimum width=1.5cm, minimum height=1.5cm] at (15, -2.5) (otile) {\textbf{$O_{tile}$}};
+
+% THE BOTTLENECK: Reading P from Global Memory (Centered Box)
+\draw[bottleneck] (gmem.south -| ptile) -- node[pos=0.4, fill=white, draw=red!80!black, thick, rounded corners, align=center, text=black] {\textbf{Read Full $P$}\\ \footnotesize (Bottleneck)} (ptile.north);
+\draw[->, ultra thick, purple!80!black] (gmem.south -| vtile) -- node[right, text=black] {\footnotesize Load Tile} (vtile.north);
+
+% Arrows for Dot Product
+\draw[->, ultra thick, purple!80!black] (ptile.south) to[out=270, in=180] node[pos=0.5, above, text=black] {$\times$} (otile.west);
+\draw[->, ultra thick, purple!80!black] (vtile.south) to[out=270, in=0] (otile.east);
+
+% Writing Final Output (Centered Box)
+\draw[->, ultra thick, blue!80!black] (otile.north) -- node[pos=0.3, fill=white, draw=blue!80!black, thick, rounded corners, align=center, text=black] {\textbf{Commit $O_{tile}$}} (gmem.south -| otile);
+
+
+% ================= BACKGROUND PHASE BOXES =================
+\begin{scope}[on background layer]
+    \node[phasebox, fill=orange!5, fit={(-0.2, 1.9) (6.2, -3.7)}] (phase1) {};
+    \node[below=0.2cm of phase1, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 1: Tiled $QK^T$};
+
+    \node[phasebox, fill=cyan!5, fit={(6.6, 1.9) (11.4, -3.7)}] (phase2) {};
+    \node[below=0.2cm of phase2, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 2: Global Softmax};
+
+    \node[phasebox, fill=purple!5, fit={(11.8, 1.9) (18.2, -3.7)}] (phase3) {};
+    \node[below=0.2cm of phase3, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 3: Tiled $PV$};
+\end{scope}
+
+\end{tikzpicture}
+}
+\caption{Visualizing \textbf{Method 2} kernel flow. Red arrows explicitly indicate the severe bandwidth bottleneck caused by the fragmentation of the algorithm, forcing quadratic data materialization between the distinct kernel launches.}
+\label{fig:method2_poster}
+\end{figure}
+
+
+
+\subsubsection*{Method 2: Shared Memory Tiled Multiplication}
+
+This method introduces hardware-aware memory management by utilizing the GPU's ultra-fast L1 Cache (Shared Memory, $\mathcal{SM}$) to accelerate the heavy matrix multiplication phases. However, it still relies on separate kernels for the full attention sequence, leaving the normalization phase vulnerable to the memory wall.
+
+\textbf{Phase 1: Tiled Query-Key Dot Product (\texttt{matmul\_qkt\_shar})} \\
+To compute $S = QK^T \in \mathbb{R}^{N \times N}$, this kernel divides the computation into 2D tiles of size $B \times B$ (where $B = 32$ is defined by \texttt{TILE\_WIDTH}). Instead of fetching directly from global memory ($\mathcal{GM}$) for every multiply-accumulate operation, threads within a block collaboratively load a tile of $Q$ and $K$ into shared memory. The iterative process over the feature dimension $d_k$ is divided into $\lceil d_k / B \rceil$ phases. For each phase $p$:
+\begin{equation*}
+    \mathcal{SM}_Q \leftarrow \text{Load}_{\mathcal{GM}}(Q_{i, p \cdot B + \text{tx}}), \quad \mathcal{SM}_K \leftarrow \text{Load}_{\mathcal{GM}}(K_{j, p \cdot B + \text{ty}})
+\end{equation*}
+After a \texttt{\_\_syncthreads()} barrier ensures the tile is fully loaded across the block, the partial sum is computed entirely from ultra-fast shared memory:
+\begin{equation}
+    S_{i,j} \mathrel{+}= \sum_{k=1}^{B} \left( \text{Load}_{\mathcal{SM}}(\mathcal{SM}_Q[\text{ty}, k]) \times \text{Load}_{\mathcal{SM}}(\mathcal{SM}_K[k, \text{tx}]) \right)
+\end{equation}
+A second \texttt{\_\_syncthreads()} barrier ensures all threads finish computing before the next phase overwrites the shared memory. Finally, the accumulated scalar is written to global memory via $\text{Store}_{\mathcal{GM}}(S_{i,j})$.
+
+\textbf{Phase 2: Row-wise Softmax (\texttt{softmax\_glob})} \\
+Crucially, because this method is unfused, it must reuse the exact same global softmax kernel as Method 1. The intermediate $S$ and $P$ matrices ($\mathbb{R}^{N \times N}$) must be fully materialized in $\mathcal{GM}$ to pass data between the discrete kernel executions. The memory transactions remain identical to the baseline, forcing three redundant $O(N)$ passes per row using strict $\text{Load}_{\mathcal{GM}}$ and $\text{Store}_{\mathcal{GM}}$ operations.
+
+\textbf{Phase 3: Tiled Probability-Value Dot Product (\texttt{matmul\_pv\_shar})} \\
+The final kernel computes $O = PV \in \mathbb{R}^{N \times d_k}$ using the exact same tiling strategy as Phase 1. The sequence dimension $N$ is divided into $\lceil N / B \rceil$ phases. Threads collaboratively load tiles of $P$ and $V$ into shared memory:
+\begin{equation*}
+    \mathcal{SM}_P \leftarrow \text{Load}_{\mathcal{GM}}(P_{i, p \cdot B + \text{tx}}), \quad \mathcal{SM}_V \leftarrow \text{Load}_{\mathcal{GM}}(V_{p \cdot B + \text{ty}, j})
+\end{equation*}
+The partial outputs are computed from $\mathcal{SM}$ and accumulated:
+\begin{equation}
+    O_{i,j} \mathrel{+}= \sum_{k=1}^{B} \left( \text{Load}_{\mathcal{SM}}(\mathcal{SM}_P[\text{ty}, k]) \times \text{Load}_{\mathcal{SM}}(\mathcal{SM}_V[k, \text{tx}]) \right)
+\end{equation}
+The final output vector representation is then committed via $\text{Store}_{\mathcal{GM}}(O_{i,j})$.
+
+Method 2 demonstrates the power and limitations of basic memory hierarchy optimization. Its defining features include:
+\begin{itemize}
+    \item \textbf{Data Reuse (Block Tiling):} By loading $32 \times 32$ blocks of data into shared memory, the kernel achieves a high degree of data reuse. Each element loaded from $\mathcal{GM}$ is utilized 32 times by the threads in the block before being discarded.
+    \item \textbf{Bandwidth Alleviation for MACs:} The global memory reads for $Q, K$, and $V$ are significantly minimized, allowing the GPU's arithmetic logic units (ALUs) to operate closer to their maximum computational throughput rather than stalling for data fetches.
+    \item \textbf{The Unfused Softmax Bottleneck:} Despite the highly optimized dot products, this method suffers from Amdahl's Law. Because the kernel execution is still fragmented, the massive $N \times N$ attention matrices ($S$ and $P$) must still be explicitly written to and read from $\mathcal{GM}$ during the softmax phase. For large sequence lengths ($N=8192$), this quadratic memory materialization remains the absolute dominant performance bottleneck.
+\end{itemize}
+
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    >=Stealth,
+    font=\sffamily,
+    % Component Styles
+    globalmem/.style={rectangle, draw=blue!80!black, fill=blue!10, thick, minimum width=19cm, minimum height=1.5cm, align=center, rounded corners},
+    sharedmem/.style={rectangle, thick, minimum width=2.5cm, minimum height=1.2cm, align=center},
+    registers/.style={rectangle, draw=red!70, fill=red!10, thick, minimum width=2.8cm, minimum height=1.2cm, align=center},
+    hollowmat/.style={rectangle, draw=gray, dashed, thick},
+    activetile/.style={rectangle, thick, align=center},
+    phasebox/.style={rectangle, draw=black!40, dashed, rounded corners, inner sep=10pt}
+]
+
+% ================= GLOBAL MEMORY (THE SOURCE & SINK) =================
+\node[globalmem] at (8.75, 4.2) (gmem) {\textbf{\Large Global Memory (HBM)} \\ \vspace{0.1cm} \footnotesize Stores the full $N \times d_k$ matrices for Query ($Q$), Key ($K$), Value ($V$), and the final Output ($O$).};
+
+% ================= PHASE 0: INIT =================
+\node[sharedmem, draw=gray!80!black, fill=gray!10] at (0, 1.2) (qchunk) {\textbf{$Q_{\text{chunk}}$} \\ \footnotesize (L1 Shared Mem)};
+\node[registers] at (0, -2.5) (regsInit) {\textbf{Registers}\\ \footnotesize $m_i = -\infty, l_i = 0$\\ \footnotesize $O_i^{(0)} = \mathbf{0}$};
+
+% Arrow from GM down to Q
+\draw[->, ultra thick, gray!80!black] (gmem.south -| qchunk) -- node[left, text=black] {\footnotesize Load Tile} (qchunk.north);
+
+% ================= PHASE 1: S COMPUTATION =================
+\node[sharedmem, draw=orange!80!black, fill=orange!10] at (4.5, 1.2) (ktile) {\textbf{$K_t^T$} \\ \footnotesize (L1 Shared Mem)};
+
+\node[hollowmat, minimum width=2.4cm, minimum height=2.4cm] at (4.5, -2.5) (smat) {};
+\draw[gray!30, very thin, step=0.6cm] ($(smat.south west)$) grid ($(smat.north east)$);
+\node[activetile, draw=orange!80!black, fill=orange!30, minimum width=0.6cm, minimum height=0.6cm, anchor=north west] at (smat.north west) (stile) {\textbf{$S$}};
+\node[below=0.1cm of smat] {\textbf{Virtual $S$} ($N \times N$)};
+
+% Arrows from GM to K, and Q/K to S
+\draw[->, ultra thick, orange!80!black] (gmem.south -| ktile) -- node[left, text=black] {\footnotesize Load Tile} (ktile.north);
+\draw[->, ultra thick, orange!80!black] (qchunk.east) to[out=0, in=180] node[pos=0.3, above, text=black] {$\times$} (stile.west);
+\draw[->, ultra thick, orange!80!black] (ktile.south) to[out=270, in=90] (stile.north);
+
+% ================= PHASE 2: P COMPUTATION =================
+\node[hollowmat, minimum width=2.4cm, minimum height=2.4cm] at (9, -2.5) (pmat) {};
+\draw[gray!30, very thin, step=0.6cm] ($(pmat.south west)$) grid ($(pmat.north east)$);
+\node[activetile, draw=cyan!80!black, fill=cyan!30, minimum width=0.6cm, minimum height=0.6cm, anchor=north west] at (pmat.north west) (ptile) {\textbf{$P$}};
+\node[below=0.1cm of pmat] {\textbf{Virtual $P$} ($N \times N$)};
+
+% Phase 2 Arrows (Online Softmax)
+\draw[->, ultra thick, cyan!80!black] (stile.east) -- node[above, text=black, align=center] {\textbf{Online Softmax}} node[below, text=black, align=center] {\footnotesize Warp Reduce} (ptile.west);
+
+% ================= PHASE 3: O COMPUTATION =================
+\node[sharedmem, draw=purple!80!black, fill=purple!10] at (13.5, 1.2) (vtile) {\textbf{$V_t$} \\ \footnotesize (Overwrites $K_t$)};
+
+\node[hollowmat, minimum width=1.2cm, minimum height=2.4cm] at (13.5, -2.5) (omat) {};
+\draw[gray!30, very thin, xstep=1.2cm, ystep=0.6cm] ($(omat.south west)$) grid ($(omat.north east)$);
+\node[activetile, draw=purple!80!black, fill=purple!30, minimum width=1.2cm, minimum height=0.6cm, anchor=north west] at (omat.north west) (otile) {\textbf{$O$}};
+\node[below=0.1cm of omat] {\textbf{Virtual $O$} ($N \times d_k$)};
+
+% Phase 3 Arrows (V load and PxV multiply)
+\draw[->, ultra thick, purple!80!black] (gmem.south -| vtile) -- node[right, text=black] {\footnotesize Load Tile} (vtile.north);
+\draw[->, ultra thick, purple!80!black] (ptile.east) -- node[above, text=black] {$\times$} (otile.west);
+\draw[->, ultra thick, purple!80!black] (vtile.south) to[out=270, in=90] (otile.north);
+
+% ================= PHASE 4: COMMIT =================
+\node[registers] at (17.5, -2.5) (norm) {\textbf{Normalize} \\ \footnotesize $O_i = O_i^{(\text{final})} / l_i$};
+
+% Phase 4 Arrows (Normalize and Write up to GM)
+\draw[->, ultra thick, blue!80!black] (otile.east) -- (norm.west);
+\draw[->, ultra thick, blue!80!black] (norm.north) -- node[right, text=black, align=left] {\footnotesize \textbf{Commit Once}\\ \footnotesize (Bypasses $S$ \& $P$)} (gmem.south -| norm);
+
+% ================= BACKGROUND PHASE BOXES =================
+\begin{scope}[on background layer]
+    % Adjusted coordinates so top arrows are clear, and labels naturally fall at the bottom
+    \node[phasebox, fill=gray!5, fit={(qchunk) (regsInit) (0, 1.9) (0, -3.7)}] (phase0) {};
+    \node[below=0.2cm of phase0, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 0: Init};
+
+    \node[phasebox, fill=orange!5, fit={(ktile) (smat) (4.5, 1.9) (4.5, -3.7)}] (phase1) {};
+    \node[below=0.2cm of phase1, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 1: Compute $S$};
+
+    \node[phasebox, fill=cyan!5, fit={(pmat) (9, 1.9) (9, -3.7)}] (phase2) {};
+    \node[below=0.2cm of phase2, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 2: Compute $P$};
+
+    \node[phasebox, fill=purple!5, fit={(vtile) (omat) (13.5, 1.9) (13.5, -3.7)}] (phase3) {};
+    \node[below=0.2cm of phase3, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 3: Compute $O$};
+
+    \node[phasebox, fill=blue!5, fit={(norm) (17.5, 1.9) (17.5, -3.7)}] (phase4) {};
+    \node[below=0.2cm of phase4, draw, thick, rounded corners, fill=white, font=\bfseries\normalsize] {Phase 4: Commit};
+\end{scope}
+
+\end{tikzpicture}
+}
+\caption{Visualizing \textbf{Method 3} kernel flow. The large block at the top represents the slow High-Bandwidth Memory (HBM). By pulling small tiles down into the fast L1 cache, the intermediate $S$ and $P$ matrices are computed dynamically on-chip (horizontally) and never return to Global Memory.}
+\label{fig:method3_poster}
+\end{figure}
+
+
+\subsubsection*{Method 3: Fused Attention (FlashAttention-like)}
+
+This advanced method represents the state-of-the-art approach to computing self-attention. It completely eliminates the quadratic memory bottleneck by fusing the $QK^T$ multiplication, the online softmax normalization, and the $PV$ multiplication into a single, continuous kernel execution. The algorithm fundamentally alters the order of operations, computing the final output block-by-block without ever materializing the $N \times N$ attention matrices in global memory ($\mathcal{GM}$).
+
+\textbf{Derivation of Online Safe Softmax} \\
+The standard safe softmax for a row $i$ is defined as $P_{i,j} = \frac{\exp(S_{i,j} - m_i)}{\sum_{k=1}^{N} \exp(S_{i,k} - m_i)}$, where the global row maximum is $m_i = \max_k(S_{i,k})$. This standard formulation inherently requires computing the entire $i^{th}$ row of $S$ and then computing the sum. This is a problem when the entire $i^{th}$ row is not stored at once in shared memory: in Method 3, the first tile of row elements are computed and then overwritten by the next tile of row elements. How is this possible?
+
+Method 3 utilizes an \textit{online} computation. By processing the sequence in tiles indexed by $t$, we can maintain a running maximum $m_i^{(t)}$ and a running sum of exponentials $l_i^{(t)}$. When transitioning from block $t-1$ to block $t$, the new running maximum is updated as $m_i^{(t)} = \max\left(m_i^{(t-1)}, m_{i,t}\right)$. If the maximum increases, the previous running sum $l_i^{(t-1)}$ must be rescaled to match the new maximum before adding the current block's exponentials:
+\begin{equation}
+    l_i^{(t)} = l_i^{(t-1)} \exp\left(m_i^{(t-1)} - m_i^{(t)}\right) + \sum_{j \in \text{tile } t} \exp\left(S_{i,j} - m_i^{(t)}\right)
+\end{equation}
+Consequently, any previously accumulated partial outputs involving the Value matrix ($O_i^{(t-1)}$) must also be dynamically rescaled by the identical exponential difference, $\exp\left(m_i^{(t-1)} - m_i^{(t)}\right)$, to preserve exact mathematical equivalence with the standard attention formula.
+
+\textbf{Initialization and Query Loading} \\
+The kernel is launched with a 1D grid of blocks, where each block processes a chunk of $B=32$ rows. For a given row $i$, a thread $T_i$ initializes its running statistics in ultra-fast, thread-local registers: a running maximum $m_i^{(0)} = -\infty$, a running sum $l_i^{(0)} = 0$, and a partial output vector $O_i^{(0)} = \mathbf{0} \in \mathbb{R}^{d_k}$. 
+Initially, the block collaboratively loads its corresponding $B \times d_k$ tile of the Query matrix into shared memory ($\mathcal{SM}_Q$):
+\begin{equation*}
+    \mathcal{SM}_Q \leftarrow \text{Load}_{\mathcal{GM}}(Q_{\text{row\_chunk}})
+\end{equation*}
+
+\textbf{The Fused Iteration Loop} \\
+The algorithm iterates over the sequence dimension $N$ in tiles of size $B$, parameterized by $t \in [1, \lceil N/B \rceil]$. For each iteration $t$ over tiles, the core attention phases are executed sequentially within the ultra-fast L1 cache:
+\begin{itemize}
+    \item \textbf{Phase 1: Computing Raw Attention Scores ($S$).} The block loads the $t$-th tile of $K$ into shared memory:
+    \begin{equation*}
+        \mathcal{SM}_{KV} \leftarrow \text{Load}_{\mathcal{GM}}(K_t)
+    \end{equation*}
+    The expression $\mathcal{SM}_{KV}$ signifies this shared memory is to be used by tiles of $K$ and, later, to be overwritten by tiles of $V$. This way of using a common memory space for two matrices saves more memory. Thread $T_i$ then computes the scaled dot products for its row against the $K$ tile:
+    \begin{equation*}
+        S_{i,j}^{(t)} = \frac{1}{\sqrt{d_k}} \sum_{k=1}^{d_k} \left( \text{Load}_{\mathcal{SM}}(\mathcal{SM}_Q[i, k]) \times \text{Load}_{\mathcal{SM}}(\mathcal{SM}_{KV}[j, k]) \right)
+    \end{equation*}
+    
+    \item \textbf{Phase 2: Online Safe Softmax ($P$).} To compute the softmax without the full row, the kernel utilizes the online mathematical formulation derived above, heavily accelerated by warp-level intrinsics (\texttt{\_\_shfl\_down\_sync} and \texttt{\_\_shfl\_sync}). It finds the tile maximum $m_{i,t}$ and updates the global running maximum $m_i^{(t)}$:
+    \begin{equation*}
+        m_{i,t} = \max_{j \in \text{tile } t} \left(S_{i,j}^{(t)}\right), \quad m_i^{(t)} = \max\left(m_i^{(t-1)}, m_{i,t}\right)
+    \end{equation*}
+    It then computes the exponential difference (\texttt{exp\_diff}), the local exponentials $P_{i,j}^{(t)}$, and updates the global running sum $l_i^{(t)}$:
+    \begin{align*}
+        \text{exp\_diff} &= \exp\left(m_i^{(t-1)} - m_i^{(t)}\right) \\
+        P_{i,j}^{(t)} &= \exp\left(S_{i,j}^{(t)} - m_i^{(t)}\right) \quad \xrightarrow{} \quad \text{Store}_{\mathcal{SM}}(\mathcal{SM}_P[i,j]) \\
+        l_i^{(t)} &= l_i^{(t-1)} \times \text{exp\_diff} + \sum_{j \in \text{tile } t} P_{i,j}^{(t)}
+    \end{align*}
+    
+    \item \textbf{Phase 3: Value Multiplication and Accumulation ($O$).} The $t$-th tile of $V$ is loaded from global memory, \textit{overwriting} the $K$ tile in $\mathcal{SM}$ to save cache space:
+    \begin{equation*}
+        \mathcal{SM}_{KV} \leftarrow \text{Load}_{\mathcal{GM}}(V_t)
+    \end{equation*}
+    Thread $T_i$ then scales its previously accumulated output vector in registers by the \texttt{exp\_diff} to correct the softmax weights, and accumulates the new $P \times V$ dot products:
+    \begin{equation}
+        O_i^{(t)} = \left( O_i^{(t-1)} \times \text{exp\_diff} \right) + \sum_{j \in \text{tile } t} \left( \text{Load}_{\mathcal{SM}}(\mathcal{SM}_P[i,j]) \times \text{Load}_{\mathcal{SM}}(\mathcal{SM}_{KV}[j, \mathbf{v}]) \right)
+    \end{equation}
+\end{itemize}
+
+\textbf{Final Normalization and Commit} \\
+After the loop concludes, thread $T_i$ holds the unnormalized output vector in its registers. It divides by the final running sum $l_i^{(\text{final})}$ and writes the result strictly once to global memory:
+\begin{equation}
+    O_i = \frac{O_i^{(\text{final})}}{l_i^{(\text{final})}} \quad \xrightarrow{} \quad \text{Store}_{\mathcal{GM}}(O_{i})
+\end{equation}
+
+Method 3 resolves the memory wall through algorithmic redesign rather than just caching. Its defining features include:
+\begin{itemize}
+    \item \textbf{Asymptotic Bandwidth Reduction:} By fusing the operations, the algorithm strictly avoids writing and reading the $N \times N$ $S$ and $P$ matrices to $\mathcal{GM}$. The memory complexity drops from $O(N^2)$ to $O(Nd_k)$, transforming the workload from memory-bound back to compute-bound.
+    \item \textbf{Register-Heavy Accumulation:} The intermediate output vectors ($O_i$) are held entirely in thread-local registers (\texttt{O\_local[8]}). This provides massive throughput but heavily consumes hardware resources, resulting in lower occupancy (fewer active warps per SM) that is more than offset by the reduction in memory latency.
+    \item \textbf{Bank Conflict Elimination:} Shared memory arrays ($\mathcal{SM}_Q, \mathcal{SM}_{KV}, \mathcal{SM}_P$) are dynamically allocated with structural padding (\texttt{stride = d\_k + 1} and \texttt{p\_stride = BLOCK\_SIZE + 1}). This deliberate misalignment ensures that simultaneous column-wise and row-wise memory access patterns do not trigger 32-way bank conflicts within the L1 cache.
+    \item \textbf{Warp-Level Intrinsics:} Instead of using slow shared memory for intermediate mathematical reductions (like finding the maximum or sum of a row), the kernel leverages hardware-level warp shuffling (\texttt{\_\_shfl\_down\_sync}). Threads instantly pass values directly to each other's registers, bypassing the cache hierarchy entirely for extreme execution speed.
+\end{itemize}
+
+\section*{Evaluation Metrics}
+The evaluation will focus on the following key metrics gathered via standard hardware profiling tools, directly correlating to the subsequent architectural analysis:
+\begin{itemize}
+    \item \textbf{Correctness (Mathematical Parity):} We calculate the Mean Absolute Error (MAE) between the custom CUDA kernel outputs and a double-precision (FP64) CPU-computed golden standard utilizing NumPy \cite{numpy}. This metric ensures that aggressive thread-level memory manipulation and online softmax approximations maintain acceptable accuracy within the strict boundaries and truncation limits of the IEEE 754 32-bit floating-point (FP32) standard \cite{ieee754}.
+    
+    \item \textbf{Execution Speed-up:} We measure the absolute execution latency (wall-clock time in milliseconds) across the three methods. This metric quantifies the real-world performance gained by transitioning from a standard sequential approach to highly optimized, memory-efficient parallel execution.
+    
+    \item \textbf{Compute to Global Memory Access (CGMA) Ratio:} Rooted in the principles of IO-Awareness formalized by Dao et al. \cite{dao2022}, this metric evaluates the primary objective of mitigating the memory wall. It measures exactly how many floating-point operations are performed for every byte transferred over the global memory bus, directly quantifying how effectively memory tiling and kernel fusion eliminate intermediate $O(N^2)$ memory read/writes.
+    
+    \item \textbf{Compute and Global Memory Bandwidth Efficiency:} To evaluate hardware saturation, we track the percentage of the Tesla T4's theoretical peak performance utilized during execution. By measuring raw math throughput against the hardware's computational capacity ceiling of 8.1 TFLOPS (FP32), and global memory throughput against the maximum global memory bandwidth of 320 GB/s, this metric allows us to diagnose whether an algorithm is bandwidth-bound (starved for data) or instruction-bound (delayed by complex pipeline dependencies and transcendental functions like \texttt{expf}).
+    
+    \item \textbf{Register Utilization and Occupancy:} Because the fully fused kernel (Method 3) forces threads to maintain running maximums and sums entirely on-chip to bypass main memory, it aggressively consumes physical hardware registers. We track the register allocation per thread to analyze the critical hardware trade-off: maximizing data locality (which massively increases speed) versus minimizing global occupancy (the sheer number of concurrent threads that can physically reside on the multiprocessor).
+\end{itemize}
+
+\section{Results and Discussion}
+
+In this section, comparative performances of Methods 1, 2, and 3 (Global Memory, Shared Tiling, and Fused Kernel methods) are discussed in terms of mean absolute error, execution speed-up, CGMA, compute efficiency and global memory bandwidth efficiency.
+
+\subsection{Correctness}
+
+Before evaluating how fast the algorithms run, we first need to ensure their math is correct. To do this, the GPU results were compared against a reference baseline calculated on a CPU using NumPy \cite{numpy}. The CPU naturally computes using high-precision 64-bit numbers. However, to maximize processing speed on the Tesla T4 GPU given the usage limitation of Google Colab, all three of our methods were restricted to lower-precision 32-bit numbers. 
+
+All three methods successfully calculated the self-attention mechanism with high accuracy. Method 1 (Global Memory) and Method 2 (Shared Tiled) yielded an identical, very small error margin of $2.128 \times 10^{-5}$ when compared to the CPU reference. Interestingly, Method 3 (Fused Kernel) demonstrated an even better accuracy, achieving an error margin of $1.991 \times 10^{-5}$. 
+
+This tiny variation is completely normal. Because the GPU is using 32-bit numbers, it can only hold a limited number of decimal places before it has to round off \cite{ieee754}. When executing the self-attention mechanism over a long sequence length ($N=4096$), the GPU must perform billions of multiplications and additions. Across thousands of threads, these tiny rounding adjustments gradually accumulate into a microscopic error. Nonetheless, the errors are tiny enough to validate the capability of the methods to execute the mathematics of self-attention mechanism accurately.
+
+\subsection{Execution Speed-up}
+
+Execution time is the most direct way to measure performance. In the real world, this dictates how quickly an AI chatbot can generate a response. 
+
+Method 1 (Global Memory) served as our unoptimized baseline. Because it executes the self-attention phases in a strict step-by-step sequence without caching, it constantly hits the "memory wall"—spending massive amounts of time reading and writing to the slow HBM. It required $114.303$ ms to complete the calculation. 
+
+The introduction of Method 2 (Shared Memory Tiling) yielded a massive improvement, finishing the calculation in just $19.991$ ms. This represents a $5.72\times$ speed-up over the baseline. It achieves this by loading smaller "tiles" or sub-blocks of the $Q$ and $K$ matrices into the fast shared memory of the GPU, drastically reducing the number of redundant fetches from the slow main memory.
+
+\begin{figure}[h]
+    \centering
+    \begin{tikzpicture}
+        \begin{axis}[
+            ybar,
+            title={Execution Time (ms)},
+            symbolic x coords={Method 1, Method 2, Method 3},
+            xtick=data,
+            nodes near coords,
+            ymin=0, ymax=140,
+            ylabel={Time (ms)},
+            bar width=25pt,
+            enlarge x limits=0.3,
+            ]
+            \addplot[fill=blue!60] coordinates {(Method 1, 114.30) (Method 2, 19.99) (Method 3, 14.72)};
+        \end{axis}
+    \end{tikzpicture}
+    \caption{Execution Time Comparison. Method 3 achieves a 7.77x speedup over the global baseline.}
+\end{figure}
+
+However, the ultimate breakthrough was Method 3 (Fused Kernel). Inspired by the FlashAttention architecture \cite{dao2022}, this method achieved the absolute lowest execution time of $14.717$ ms, resulting in a remarkable $7.77\times$ speed-up over the baseline. 
+
+This profound difference highlights a critical lesson in parallel computing. If we only count the raw number of math operations, Method 3 actually performs slightly *more* math than the baseline because it has to recalculate scaling factors on the fly to process the softmax function in one pass. Yet, it still executes significantly faster. To understand why an algorithm doing more math finishes first, we have to look closely at how efficiently each method utilizes the GPU's hardware and memory hierarchy.
+
+\subsection{Hardware Utilization and Compute Efficiency}
+
+The underlying physical mechanics responsible for the $7.77\times$ speed-up are heavily rooted in the principles of IO-Awareness, a concept heavily formalized by Dao et al. in their seminal FlashAttention research \cite{dao2022}. Modern GPU architectures suffer from a severe imbalance: while the raw computational power (TFLOPS) has scaled exponentially, the memory bandwidth (GB/s) connecting the processing cores to the HBM has scaled at a much slower rate. This disparity creates a "memory wall." The hardware profiling data extracted during execution clearly maps how each kernel interacts with this wall.
+
+\textbf{Compute to Global Memory Access (CGMA) Ratio:} The most direct mathematical measure of an algorithm's IO-Awareness is its CGMA ratio. To quantify exactly how each algorithm navigates the memory wall, this metric tracks how many floating-point math operations are executed for every single byte transferred over the slow global memory bus. 
+
+Method 1 and Method 2 crash directly into the memory wall, exhibiting a highly constrained CGMA ratio of just $31.4$. This low score exposes the fundamental flaw of the standard attention mechanism: it requires $O(N^2)$ memory complexity because it physically materializes the massive intermediate score matrix $S$ and the probability matrix $P$ directly to the slow High-Bandwidth Memory (HBM) \cite{dao2022}. Method 2 attempts to mitigate this by loading small blocks into fast shared memory, which speeds up the initial math. However, its CGMA ratio remains bottlenecked at $31.4$ because it still operates in separate phases. After the math is done, Method 2 is still forced to push the massive $O(N^2)$ intermediate results across the memory bus to the HBM, offering no real escape from the memory wall.
+
+In stark contrast, Method 3 produced an extraordinary CGMA spike to $1062.0$. It circumvents the memory wall entirely through IO-aware kernel fusion. By restructuring the algorithm into block-wise loops, it fuses the multiplication and softmax steps into one continuous pipeline. Because the intermediate matrices are updated on the fly and kept strictly on-chip, they are never written out to the HBM. By drastically reducing the bytes transferred, Method 3 performs over a thousand mathematical operations using data already inside the cores before needing to fetch anything new—effectively hiding any memory delay behind a continuous wall of computation.
+
+\begin{figure}[h]
+    \centering
+    \begin{tikzpicture}
+        \begin{axis}[
+            ybar,
+            title={Compute to Global Memory Access (CGMA) Ratio},
+            symbolic x coords={Method 1, Method 2, Method 3},
+            xtick=data,
+            nodes near coords,
+            ymin=0, ymax=1250,
+            ylabel={CGMA Ratio},
+            bar width=25pt,
+            enlarge x limits=0.3,
+            ]
+            \addplot[fill=red!60] coordinates {(Method 1, 31.4) (Method 2, 31.4) (Method 3, 1062.0)};
+        \end{axis}
+    \end{tikzpicture}
+    \caption{CGMA Ratio. Method 3's ratio of 1062.0 indicates an immense reduction in global memory dependency.}
+\end{figure}
+
+\textbf{Global Memory Bandwidth vs. Compute Performance:} The severe hardware imbalance between raw compute power and memory speed becomes visually apparent in our efficiency metrics. Method 2 (Shared Tiled) tried to fight the memory wall with brute force by saturating the memory bus, achieving a throughput of $13.8$ GB/s (which represents $4.33\%$ peak memory bandwidth efficiency). However, because it still had to wait for those massive data transfers to finish, its actual compute efficiency stalled at just $5.37\%$ ($0.435$ TFLOPS). 
+
+Method 3 perfectly embodies the principle of IO-Awareness: it consumed a minuscule $0.6$ GB/s, representing an almost non-existent $0.18\%$ of the Tesla T4's total available global memory bandwidth. By actively starving the memory bus, it proved that it wasn't waiting for data. Consequently, it achieved the highest compute throughput of the suite at $0.605$ TFLOPS ($7.47\%$ compute efficiency). As noted in the FlashAttention literature, standard attention is heavily memory-bound \cite{dao2022}. Method 3 proves that to raise the ceiling on computational efficiency, we must avoid the memory wall rather than trying to move data across it faster.
+
+\textbf{Analysis of Unutilized Compute Capacity:} If Method 3 successfully bypassed the memory wall, this naturally raises the question: why does approximately $92\%$ of the Tesla T4's theoretical 8.1 TFLOPS capacity remain unutilized? The answer is that once the memory wall is conquered, the algorithm hits a secondary barrier: an "instruction wall." 
+
+The 8.1 TFLOPS peak assumes a continuous stream of the simplest possible math instructions. However, the online softmax formulation required by Method 3 introduces complex math (like calculating exponents via \texttt{expf}) and mandatory waiting periods (where threads must sync up to share local maximums). These complex instructions take much longer for the hardware to process. Furthermore, threads must calculate a local maximum before they can calculate the exponentials. Because of this required sequence, the GPU cannot perfectly overlap all its math tasks, leaving a large portion of its theoretical capacity unutilized due to the complexity of the instructions, not a lack of data.
+
+\begin{figure}[h]
+    \centering
+    \begin{tikzpicture}
+        \begin{axis}[
+            xbar,
+            xmin=0, xmax=11,
+            symbolic y coords={Method 3, Method 2, Method 1},
+            ytick=data,
+            nodes near coords,
+            nodes near coords style={anchor=west, xshift=5pt, yshift=0pt, font=\small},
+            enlarge y limits=0.3,
+            legend style={at={(0.5,1.16)}, anchor=north, legend columns=-1},
+            width=14cm, height=6.5cm,
+            xlabel={Hardware Efficiency (\%)}
+            ]
+            
+            % Compute Efficiency
+            \addplot[fill=green!60, point meta=explicit symbolic] coordinates {
+                (0.94,Method 1) [0.94\% (0.076 TFLOPS)]
+                (5.37,Method 2) [5.37\% (0.435 TFLOPS)]
+                (7.47,Method 3) [7.47\% (0.605 TFLOPS)]
+            };
+            
+            % Memory Bandwidth Efficiency
+            \addplot[fill=orange!60, point meta=explicit symbolic] coordinates {
+                (0.76,Method 1) [0.76\% (2.4 GB/s)]
+                (4.33,Method 2) [4.33\% (13.8 GB/s)]
+                (0.18,Method 3) [0.18\% (0.6 GB/s)]
+            };
+            
+            \legend{Compute Efficiency, Memory Bandwidth Efficiency}
+        \end{axis}
+    \end{tikzpicture}
+    \caption{Efficiency Comparison with Hard Throughput Metrics. Method 3 maximizes compute unit throughput while dramatically minimizing the stress placed on the global memory bandwidth.}
+\end{figure}
+
+\textbf{Register Utilization and Occupancy:} Finally, to physically execute this IO-aware strategy and avoid the global memory wall, the algorithm must hoard data in the absolute fastest memory available—the tiny storage spots located right inside the processing cores themselves, called "registers." Our hardware tests showed that Method 3 aggressively gave each thread the maximum allowed limit of 64 registers, far exceeding the 45 registers used by Method 2.
+
+In our code, we force the most important running totals to stay pinned inside these ultra-fast registers. We also used a clever GPU feature called a "warp shuffle" (\texttt{\_\_shfl\_down\_sync}), which lets teams of 32 threads instantly pass numbers directly to each other's personal registers without dropping data down into any slower, communal memory spaces. While hoarding so much personal memory means the GPU cannot fit as many total threads working at the exact same time (lowering global "occupancy"), the execution profile proves that this trade-off is immensely profitable. In the face of the memory wall, maximizing data locality within the registers yields exponentially better performance than maximizing the number of threads but starving them of data.
+
+\section{Conclusion}
+
+The evolution of the Transformer architecture relies heavily on overcoming the quadratic scaling complexity of the self-attention mechanism. This project sought to physically quantify that complexity, proving empirically that the primary computational barrier preventing massive-context sequence modeling is not arithmetic intensity, but the structural limitations of High-Bandwidth Memory architecture. 
+
+By profiling Method 1 (Global Memory baseline) against Method 2 (Shared Memory Tiling) and Method 3 (a fully Fused IO-aware kernel utilizing register tiling), the experimental data successfully isolated the precise moment the execution bottleneck shifts from bandwidth starvation to computational saturation. The unfused architectures squandered the vast majority of their execution latency transferring large intermediate attention matrices across the GPU memory bus. In contrast, by implementing block-wise memory tiling and online softmax calculations, Method 3 managed to execute the entirety of the self-attention equation exclusively within the on-chip SRAM and thread-local registers. 
+
+This restructuring effectively reduced global memory reads and writes to near-zero, generating a towering Compute to Global Memory Access (CGMA) ratio of 1062.0. Consequently, despite performing slightly more mathematical scaling operations natively, Method 3 completely bypassed the memory wall, yielding a $7.77\times$ reduction in processing time while concurrently improving the floating-point mathematical accuracy of the output. The findings of this implementation study directly affirm the principles established by the FlashAttention mechanism: in modern hardware acceleration, managing the physical location of data is equally, if not more, critical than the algorithm used to process it. Hardware-aware optimizations, specifically kernel fusion, form the mandatory foundational infrastructure required to scale modern artificial intelligence into the era of million-token context windows.
+
+\begin{thebibliography}{9}
+
+\bibitem{vaswani2017}
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., Kaiser, L. \& Polosukhin, I. (2017). Attention is all you need. \textit{Advances in Neural Information Processing Systems}, 30.
+
+\bibitem{dao2022}
+Dao, T., Fu, D., Ermon, S., Rudra, A., \& R\'e, C. (2022). FlashAttention: Fast and memory-efficient exact attention with IO-awareness. \textit{Advances in Neural Information Processing Systems}, 35, 16344-16358.
+
+\bibitem{chollet2021}
+Chollet, F. (2021). \textit{Deep Learning with Python, Second Edition}. Manning Publications.
+
+\bibitem{numpy}
+Harris, C. R., Millman, K. J., van der Walt, S. J., et al. (2020). Array programming with NumPy. \textit{Nature}, 585(7825), 357-362.
+
+\bibitem{ieee754}
+IEEE (2019). IEEE Standard for Floating-Point Arithmetic. \textit{IEEE Std 754-2019} (Revision of IEEE 754-2008), 1-84.
+
+\bibitem{hennessy2011}
+Hennessy, J. L., \& Patterson, D. A. (2011). \textit{Computer Architecture: A Quantitative Approach} (5th ed.). Morgan Kaufmann. (Referenced for concepts regarding the memory wall and cache hierarchy).
+
+\end{thebibliography}
+
+\end{document}
